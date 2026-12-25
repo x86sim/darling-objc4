@@ -1262,6 +1262,10 @@ fixupMethodList(method_list_t *mlist, bool bundleCopy, bool sort)
     runtimeLock.assertLocked();
     ASSERT(!mlist->isFixedUp());
 
+    // Empty lists embedded in shared-cache relative_list_list_t must not be mutated.
+    if (mlist->count == 0)
+        return;
+
     // fixme lock less in attachMethodLists ?
     // dyld3 may have already uniqued, but not sorted, the list
     if (!mlist->isUniqued()) {
@@ -1361,12 +1365,12 @@ class_rw_t::extAlloc(const class_ro_t *ro, bool deepCopy)
     // have not been deep-copied
     //
     // This is probably wrong and ought to be fixed some day
-    property_list_t *proplist = ro->baseProperties;
+    property_list_t *proplist = ro->baseProperties();
     if (proplist) {
         rwe->properties.attachLists(&proplist, 1);
     }
 
-    protocol_list_t *protolist = ro->baseProtocols;
+    protocol_list_t *protolist = ro->baseProtocols();
     if (protolist) {
         rwe->protocols.attachLists(&protolist, 1);
     }
@@ -1494,12 +1498,12 @@ static void methodizeClass(Class cls, Class previously)
         if (rwe) rwe->methods.attachLists(&list, 1);
     }
 
-    property_list_t *proplist = ro->baseProperties;
+    property_list_t *proplist = ro->baseProperties();
     if (rwe && proplist) {
         rwe->properties.attachLists(&proplist, 1);
     }
 
-    protocol_list_t *protolist = ro->baseProtocols;
+    protocol_list_t *protolist = ro->baseProtocols();
     if (rwe && protolist) {
         rwe->protocols.attachLists(&protolist, 1);
     }
@@ -4323,21 +4327,19 @@ fixupProtocol(protocol_t *proto)
 
 
 /***********************************************************************
-* fixupProtocolIfNeeded
+* fixupProtocolIfNeeded_nolock
 * Fixes up all of a protocol's method lists if they aren't fixed up already.
-* Locking: write-locks runtimeLock.
+* The fix-up decision is made under runtimeLock, as in Apple objc4-912.3.
+* Locking: runtimeLock must be held by the caller.
 **********************************************************************/
 static void 
-fixupProtocolIfNeeded(protocol_t *proto)
+fixupProtocolIfNeeded_nolock(protocol_t *proto)
 {
-    runtimeLock.assertUnlocked();
+    runtimeLock.assertLocked();
     ASSERT(proto);
 
     if (!proto->isFixedUp()) {
-        mutex_locker_t lock(runtimeLock);
-        // Another thread may have fixed the protocol up while this one
-        // waited for the lock; fixing it up twice trips setFixedUp().
-        if (!proto->isFixedUp()) fixupProtocol(proto);
+        fixupProtocol(proto);
     }
 }
 
@@ -4410,9 +4412,8 @@ Method
 protocol_getMethod(protocol_t *proto, SEL sel, bool isRequiredMethod, bool isInstanceMethod, bool recursive)
 {
     if (!proto) return nil;
-    fixupProtocolIfNeeded(proto);
-
     mutex_locker_t lock(runtimeLock);
+    fixupProtocolIfNeeded_nolock(proto);
     return protocol_getMethod_nolock(proto, sel, isRequiredMethod, 
                                      isInstanceMethod, recursive);
 }
@@ -4471,9 +4472,8 @@ _protocol_getMethodTypeEncoding(Protocol *proto_gen, SEL sel,
     protocol_t *proto = newprotocol(proto_gen);
 
     if (!proto) return nil;
-    fixupProtocolIfNeeded(proto);
-
     mutex_locker_t lock(runtimeLock);
+    fixupProtocolIfNeeded_nolock(proto);
     return protocol_getMethodTypeEncoding_nolock(proto, sel, 
                                                  isRequiredMethod, 
                                                  isInstanceMethod);
@@ -4623,9 +4623,8 @@ protocol_copyMethodDescriptionList(Protocol *p,
         return nil;
     }
 
-    fixupProtocolIfNeeded(proto);
-
     mutex_locker_t lock(runtimeLock);
+    fixupProtocolIfNeeded_nolock(proto);
 
     method_list_t *mlist = 
         getProtocolMethodList(proto, isRequiredMethod, isInstanceMethod);
@@ -5806,7 +5805,7 @@ _classConformsToProtocol_unrealized(Class _Nonnull cls,
         protocols = cls->data()->protocols();
     } else {
         auto ro = cls->bits.safe_ro();
-        protocols = protocol_array_t{ro->baseProtocols};
+        protocols = protocol_array_t{ro->baseProtocols()};
     }
 
     for (const auto& protoRef : protocols) {
@@ -7819,6 +7818,7 @@ objc_duplicateClass(Class original, const char *name,
     }
 
     duplicate->chooseClassArrayIndex();
+    if (original->instancesRequireRawIsa()) duplicate->setInstancesRequireRawIsa();
 
     if (duplicate->getSuperclass()) {
         addSubclass(duplicate->getSuperclass(), duplicate);
@@ -7908,6 +7908,8 @@ static void objc_initializeClassPair_internal(Class superclass, const char *name
     meta->cache.setBit(FAST_CACHE_META);
 #endif
     meta->setInstancesRequireRawIsa();
+    // realizeClassWithoutSwift() does this for other classes.
+    if (DisableNonpointerIsa) cls->setInstancesRequireRawIsa();
 
     // Connect to superclasses and metaclasses
     cls->initClassIsa(meta);
